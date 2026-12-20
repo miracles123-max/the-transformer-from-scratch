@@ -1,12 +1,20 @@
-"""最小 Transformer 前向传播验证 + 极简字符级训练 Demo。
+"""最小 Transformer 前向传播验证 + 极简字符级训练 Demo（v1）。
 
-运行方式（在 uv 虚拟环境中）：
-    transformer-from-scratch/bin/python demo_train.py
+运行方式（在 uv 虚拟环境中，以下两种均可）：
+    python -m v1_minimal_transformer.demo_train
+    python v1_minimal_transformer/demo_train.py
 """
+
+import sys
+from pathlib import Path
 
 import torch
 
-from transformer import MinimalTransformer, TransformerConfig
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from v1_minimal_transformer import MinimalTransformer, TransformerConfig
 
 
 def check_forward_and_causality() -> None:
