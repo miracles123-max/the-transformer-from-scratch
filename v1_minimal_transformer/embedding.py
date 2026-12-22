@@ -21,22 +21,25 @@ class TransformerEmbedding(nn.Module):
         self.pos_emb = nn.Embedding(config.max_seq_len, config.d_model)
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
         """
         Args:
             input_ids: [B, T] 的整型 token ID 张量
+            start_pos: 当前序列在整段上下文中的起始位置索引（用于 KV Cache 增量解码）
 
         Returns:
             x: [B, T, D] 的嵌入向量张量
         """
         _, seq_len = input_ids.shape
-        if seq_len > self.max_seq_len:
+        if start_pos < 0 or start_pos + seq_len > self.max_seq_len:
             raise ValueError(
-                f"输入序列长度 {seq_len} 超过了 max_seq_len ({self.max_seq_len})"
+                f"位置范围 [{start_pos}, {start_pos + seq_len}) 超出了 max_seq_len ({self.max_seq_len})"
             )
 
-        # 生成位置索引 [0, 1, ..., T-1]，形状 [T]
-        positions = torch.arange(seq_len, device=input_ids.device)
+        # 生成位置索引 [start_pos, ..., start_pos + T - 1]，形状 [T]
+        positions = torch.arange(
+            start_pos, start_pos + seq_len, device=input_ids.device
+        )
 
         # [B, T, D] + [T, D] (自动按 batch 维度广播)
         x = self.token_emb(input_ids) + self.pos_emb(positions)
