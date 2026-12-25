@@ -7,7 +7,8 @@
 | 版本目录 | 核心架构 | 状态 |
 | :--- | :--- | :--- |
 | [`v1_minimal_transformer/`](v1_minimal_transformer/) | 2018 GPT-1 原版最小实现：Learned Pos Emb + Causal Self-Attention + GELU FFN + Post-LN + Weight Tying | ✅ 已完成 |
-| `v2_...`（规划中） | 架构演进：Pre-LN / RMSNorm、RoPE 旋转位置编码、SwiGLU、GQA / KV Cache、Mini BPE 等 | 🚧 待开始 |
+| [`v2_rope_rmsnorm/`](v2_rope_rmsnorm/) | 现代架构演进第 1 步：**RoPE 旋转位置编码** + 手写 **RMSNorm** + **Pre-Norm**（含 `final_norm` 与 v1 对比实验） | ✅ 已完成 |
+| `v3_...`（规划中） | 后续演进：SwiGLU、GQA（分组查询注意力）、KV Cache、Mini BPE 等 | 🚧 待开始 |
 
 ## 环境准备（`uv`）
 
@@ -17,10 +18,14 @@ source transformer-from-scratch/bin/activate
 uv pip install torch
 ```
 
-## 快速运行 v1
+## 快速运行
 
 ```bash
+# 运行 v1（2018 GPT-1 原版）
 python -m v1_minimal_transformer.demo_train
+
+# 运行 v2（RoPE + Pre-RMSNorm 校验 & v1 vs v2 同条件对比）
+python -m v2_rope_rmsnorm.demo_train
 ```
 
-更多细节与架构图示请查看 [`v1_minimal_transformer/README.md`](v1_minimal_transformer/README.md)。
+更多细节请查看各版本目录下的 `README.md`。
