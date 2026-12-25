@@ -1,19 +1,21 @@
 """多头因果自注意力（Masked Multi-Head Self-Attention）。"""
 
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import TransformerConfig
 
+KVCache = tuple[torch.Tensor, torch.Tensor]
+
 
 class CausalSelfAttention(nn.Module):
-    """标准缩放点积多头自注意力（带下三角因果掩码）。
+    """标准缩放点积多头自注意力（带因果掩码与可选 KV Cache）。
 
     计算公式：
         Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k) + M) V
     其中 M 为上三角 -inf 掩码，确保位置 t 只能看到 <= t 的 token。
+    使用 PyTorch 内置的 F.scaled_dot_product_attention 融合实现，避免显式物化 [B, H, T, T] 矩阵。
     """
 
     def __init__(self, config: TransformerConfig) -> None:
@@ -30,24 +32,23 @@ class CausalSelfAttention(nn.Module):
         # 多头拼接后的输出投影 W_O
         self.out_proj = nn.Linear(config.d_model, config.d_model)
 
-        self.attn_dropout = nn.Dropout(config.dropout)
+        self.dropout_p = config.dropout
         self.resid_dropout = nn.Dropout(config.dropout)
 
-        # 预先注册下三角因果掩码（不作为可训练参数，但随模型自动迁移设备）
-        # 形状 [1, 1, T_max, T_max]，下三角为 1，上三角为 0
-        causal_mask = torch.tril(torch.ones(config.max_seq_len, config.max_seq_len))
-        self.register_buffer(
-            "causal_mask",
-            causal_mask.view(1, 1, config.max_seq_len, config.max_seq_len),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_kv: KVCache | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, KVCache]:
         """
         Args:
-            x: [B, T, D]
+            x:         [B, T, D]
+            past_kv:   可选的历史缓存 (past_k, past_v)，各自形状为 [B, H, T_past, d_k]
+            use_cache: 若为 True，额外返回拼接后的 (k, v) 供后续增量解码复用
 
         Returns:
-            out: [B, T, D]
+            out: [B, T, D]（当 use_cache=True 时返回 (out, (k, v))）
         """
         batch_size, seq_len, d_model = x.shape
 
@@ -56,22 +57,44 @@ class CausalSelfAttention(nn.Module):
         k = self.k_proj(x).view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-        # 2. 计算缩放点积注意力分数: [B, H, T, d_k] @ [B, H, d_k, T] -> [B, H, T, T]
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        # 2. 若提供了历史 KV Cache，沿序列维度拼接得到完整上下文 K, V
+        past_len = 0
+        if past_kv is not None:
+            past_k, past_v = past_kv
+            past_len = past_k.size(2)
+            k = torch.cat([past_k, k], dim=2)
+            v = torch.cat([past_v, v], dim=2)
 
-        # 3. 施加因果掩码：屏蔽未来位置（上三角置为 -inf，softmax 后权重为 0）
-        mask = self.causal_mask[:, :, :seq_len, :seq_len]
-        scores = scores.masked_fill(mask == 0, float("-inf"))
+        # 3. 融合缩放点积注意力（SDPA）: [B, H, T, d_k]
+        # 注意：F.scaled_dot_product_attention 不读取 module.training，需手动控制 eval 时的 dropout_p
+        dropout_p = self.dropout_p if self.training else 0.0
+        if past_kv is None:
+            # 无缓存（训练 / Prefill）：直接使用内置因果掩码
+            context = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=dropout_p, is_causal=True
+            )
+        elif seq_len == 1:
+            # 单 token 增量解码：当前查询位于序列末尾，可关注全部历史键与自身
+            context = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=dropout_p, is_causal=False
+            )
+        else:
+            # 带缓存的多 token 续写：构造 [T, T_past + T] 下三角布尔因果掩码
+            total_len = k.size(2)
+            attn_mask = torch.tril(
+                torch.ones(seq_len, total_len, dtype=torch.bool, device=q.device),
+                diagonal=past_len,
+            )
+            context = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False
+            )
 
-        # 4. Softmax 归一化 + Dropout
-        attn_weights = F.softmax(scores, dim=-1)
-        attn_weights = self.attn_dropout(attn_weights)
-
-        # 5. 加权求和: [B, H, T, T] @ [B, H, T, d_k] -> [B, H, T, d_k]
-        context = torch.matmul(attn_weights, v)
-
-        # 6. 合并多头: [B, H, T, d_k] -> [B, T, H, d_k] -> [B, T, D]
+        # 4. 合并多头: [B, H, T, d_k] -> [B, T, H, d_k] -> [B, T, D]
         context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
 
-        # 7. 输出投影 + 残差 Dropout
-        return self.resid_dropout(self.out_proj(context))
+        # 5. 输出投影 + 残差 Dropout
+        out = self.resid_dropout(self.out_proj(context))
+
+        if use_cache:
+            return out, (k, v)
+        return out
